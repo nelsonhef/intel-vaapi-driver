@@ -54,13 +54,20 @@ find %{buildroot} -name "*.la" -delete
 
 # Install AppData and add modalias provides
 install -pm 0644 -D %{SOURCE1} %{buildroot}%{_metainfodir}/%{name}.metainfo.xml
-%{SOURCE2} src/i965_pciids.h | xargs appstream-util add-provide %{buildroot}%{_metainfodir}/%{name}.metainfo.xml modalias
+config_header="%{_vpath_builddir}/src/config-meson.h"
+if [ ! -f "$config_header" ]; then
+  config_header="%{_vpath_builddir}/src/config.h"
+fi
+modaliases=$(CC="%{__cc}" %{SOURCE2} src/i965_pciids.h "$config_header")
+xargs appstream-util add-provide %{buildroot}%{_metainfodir}/%{name}.metainfo.xml modalias <<EOF
+$modaliases
+EOF
 
 %check
 appstream-util validate --nonet %{buildroot}%{_metainfodir}/%{name}.metainfo.xml
 
 %files
 %license LICENSE
-%doc AUTHORS NEWS README
+%doc AUTHORS NEWS README.md
 %{_libdir}/dri/i965_drv_video.so
 %{_metainfodir}/%{name}.metainfo.xml

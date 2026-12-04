@@ -120,6 +120,7 @@ vainfo
 ```
 MIT License
 
+Copyright (c) IRQL_NOT_LESS_OR_EQUAL
 Copyright (c) 2023 Intel Corporation
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
