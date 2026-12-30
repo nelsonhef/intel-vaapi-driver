@@ -60,7 +60,7 @@ gen6_mfd_init_avc_surface(VADriverContextP ctx,
 	height_in_mbs = ((pic_param->picture_height_in_mbs_minus1 + 1) & 0xff); /* frame height */
 
 	if (!gen6_avc_surface) {
-		gen6_avc_surface = calloc(sizeof(GenAvcSurface), 1);
+		gen6_avc_surface = calloc(1, sizeof(GenAvcSurface));
 		assert(gen6_avc_surface);
 		gen6_avc_surface->base.frame_store_id = -1;
 		assert((obj_surface->size & 0x3f) == 0);
@@ -709,7 +709,7 @@ gen6_mfd_avc_bsd_object(VADriverContextP ctx,
 	ADVANCE_BCS_BATCH(batch);
 }
 
-static void
+static inline void
 gen6_mfd_avc_phantom_slice_first(VADriverContextP ctx,
 								 VAPictureParameterBufferH264 *pic_param,
 								 VASliceParameterBufferH264 *next_slice_param,
@@ -718,7 +718,7 @@ gen6_mfd_avc_phantom_slice_first(VADriverContextP ctx,
 	gen6_mfd_avc_phantom_slice(ctx, pic_param, next_slice_param, gen6_mfd_context->base.batch);
 }
 
-static void
+static inline void
 gen6_mfd_avc_phantom_slice_last(VADriverContextP ctx,
 								VAPictureParameterBufferH264 *pic_param,
 								struct gen6_mfd_context *gen6_mfd_context)
@@ -1181,7 +1181,7 @@ gen6_mfd_init_vc1_surface(VADriverContextP ctx,
 	obj_surface->free_private_data = gen6_mfd_free_vc1_surface;
 
 	if (!gen6_vc1_surface) {
-		gen6_vc1_surface = calloc(sizeof(struct gen6_vc1_surface), 1);
+		gen6_vc1_surface = calloc(1, sizeof(struct gen6_vc1_surface));
 
 		if (!gen6_vc1_surface)
 			return;

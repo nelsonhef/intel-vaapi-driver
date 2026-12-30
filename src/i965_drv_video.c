@@ -31,6 +31,7 @@
 #include <unistd.h>
 #include <dlfcn.h>
 #include <drm_fourcc.h>
+#include <limits.h>
 
 #ifdef HAVE_VA_X11
 # include "i965_output_x11.h"
@@ -1157,8 +1158,9 @@ static inline bool expose_frame_level_decoding(struct i965_driver_data *const i9
 	if (!i965->codec_info->supports_short_slice_dec)
 		return false;
 
-	return profile == VAProfileH264ConstrainedBaseline
-		|| profile == VAProfileH264Main || profile == VAProfileH264High;
+	return profile == VAProfileH264ConstrainedBaseline ||
+		   profile == VAProfileH264Main ||
+		   profile == VAProfileH264High;
 }
 
 VAStatus
@@ -2057,13 +2059,47 @@ i965_surface_external_memory2(VADriverContextP ctx,
 
 	struct i965_driver_data *i965 = i965_driver_data(ctx);
 	unsigned int tiling, swizzle;
+	uint32_t pitches[ARRAY_ELEMS(memory_attribute->layers[0].pitch)];
+	uint32_t offsets[ARRAY_ELEMS(memory_attribute->layers[0].offset)];
+	unsigned int num_planes = 0;
+	unsigned int i, plane;
 
 	if (!memory_attribute)
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
 
 	/* Driver does not support more than one object. */
 	ASSERT_RET(memory_attribute->num_objects == 1, VA_STATUS_ERROR_INVALID_PARAMETER);
-	ASSERT_RET(memory_attribute->num_layers, VA_STATUS_ERROR_INVALID_PARAMETER);
+	ASSERT_RET(memory_attribute->num_layers > 0 &&
+			   memory_attribute->num_layers <= ARRAY_ELEMS(memory_attribute->layers),
+			   VA_STATUS_ERROR_INVALID_PARAMETER);
+
+	for (i = 0; i < memory_attribute->num_layers; i++) {
+		unsigned int layer_planes = memory_attribute->layers[i].num_planes;
+
+		ASSERT_RET(layer_planes > 0 && layer_planes <= ARRAY_ELEMS(pitches) - num_planes,
+				   VA_STATUS_ERROR_INVALID_PARAMETER);
+		if (layer_planes > 1) {
+			uint32_t format = drm_format_of_composite_object(memory_attribute->fourcc);
+
+			ASSERT_RET(memory_attribute->num_layers == 1 && format &&
+					   memory_attribute->layers[i].drm_format == format,
+					   VA_STATUS_ERROR_INVALID_PARAMETER);
+		}
+
+		for (plane = 0; plane < layer_planes; plane++) {
+			uint32_t pitch = memory_attribute->layers[i].pitch[plane];
+			uint32_t offset = memory_attribute->layers[i].offset[plane];
+
+			ASSERT_RET(memory_attribute->layers[i].object_index[plane] == 0 &&
+					   pitch > 0 && pitch <= INT_MAX &&
+					   offset < memory_attribute->objects[0].size,
+					   VA_STATUS_ERROR_INVALID_PARAMETER);
+			pitches[num_planes] = pitch;
+			offsets[num_planes] = offset;
+			num_planes++;
+		}
+	}
+	ASSERT_RET(offsets[0] == 0, VA_STATUS_ERROR_INVALID_PARAMETER);
 
 	obj_surface->size = memory_attribute->objects[0].size;
 	obj_surface->bo = drm_intel_bo_gem_create_from_prime(i965->intel.bufmgr,
@@ -2079,30 +2115,30 @@ i965_surface_external_memory2(VADriverContextP ctx,
 	ASSERT_RET(obj_surface->orig_height == memory_attribute->height, VA_STATUS_ERROR_INVALID_PARAMETER);
 
 	obj_surface->fourcc = memory_attribute->fourcc;
-	obj_surface->width = memory_attribute->layers[0].pitch[0];
+	obj_surface->width = pitches[0];
 
 	int bpp_1stplane = bpp_1stplane_by_fourcc(obj_surface->fourcc);
 	ASSERT_RET(IS_ALIGNED(obj_surface->width, 16), VA_STATUS_ERROR_INVALID_PARAMETER);
 	ASSERT_RET(obj_surface->width >= obj_surface->orig_width * bpp_1stplane, VA_STATUS_ERROR_INVALID_PARAMETER);
 
-	if (memory_attribute->num_layers == 1)
+	if (num_planes == 1)
 		obj_surface->height = memory_attribute->objects[0].size / obj_surface->width;
 	else
-		obj_surface->height = memory_attribute->layers[1].offset[0] / obj_surface->width;
+		obj_surface->height = offsets[1] / obj_surface->width;
 
-	if (memory_attribute->num_layers > 1) {
+	if (num_planes > 1) {
 		ASSERT_RET(obj_surface->height >= obj_surface->orig_height, VA_STATUS_ERROR_INVALID_PARAMETER);
 	}
 
 	if (tiling) {
 		ASSERT_RET(IS_ALIGNED(obj_surface->width, 128), VA_STATUS_ERROR_INVALID_PARAMETER);
 
-		if (memory_attribute->num_layers > 1)
+		if (num_planes > 1)
 			ASSERT_RET(IS_ALIGNED(obj_surface->height, 32), VA_STATUS_ERROR_INVALID_PARAMETER);
 	} else {
 		ASSERT_RET(IS_ALIGNED(obj_surface->width, i965->codec_info->min_linear_wpitch), VA_STATUS_ERROR_INVALID_PARAMETER);
 
-		if (memory_attribute->num_layers > 1)
+		if (num_planes > 1)
 			ASSERT_RET(IS_ALIGNED(obj_surface->height, i965->codec_info->min_linear_hpitch), VA_STATUS_ERROR_INVALID_PARAMETER);
 	}
 
@@ -2118,15 +2154,15 @@ i965_surface_external_memory2(VADriverContextP ctx,
 	switch (obj_surface->fourcc) {
 	case VA_FOURCC_NV12:
 	case VA_FOURCC_P010:
-		ASSERT_RET(memory_attribute->num_layers == 2, VA_STATUS_ERROR_INVALID_PARAMETER);
-		ASSERT_RET(memory_attribute->layers[0].pitch[0] == memory_attribute->layers[1].pitch[0], VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(num_planes == 2, VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(pitches[0] == pitches[1], VA_STATUS_ERROR_INVALID_PARAMETER);
 
 		obj_surface->subsampling = SUBSAMPLE_YUV420;
 		obj_surface->y_cb_offset = obj_surface->height;
 		obj_surface->y_cr_offset = obj_surface->height;
 		obj_surface->cb_cr_width = ALIGN(obj_surface->orig_width, 2) / 2;
 		obj_surface->cb_cr_height = ALIGN(obj_surface->orig_height, 2) / 2;
-		obj_surface->cb_cr_pitch = memory_attribute->layers[1].pitch[0];
+		obj_surface->cb_cr_pitch = pitches[1];
 		if (tiling)
 			ASSERT_RET(IS_ALIGNED(obj_surface->cb_cr_pitch, 128), VA_STATUS_ERROR_INVALID_PARAMETER);
 		else
@@ -2136,15 +2172,15 @@ i965_surface_external_memory2(VADriverContextP ctx,
 
 	case VA_FOURCC_YV12:
 	case VA_FOURCC_IMC1:
-		ASSERT_RET(memory_attribute->num_layers == 3, VA_STATUS_ERROR_INVALID_PARAMETER);
-		ASSERT_RET(memory_attribute->layers[1].pitch[0] == memory_attribute->layers[2].pitch[0], VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(num_planes == 3, VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(pitches[1] == pitches[2], VA_STATUS_ERROR_INVALID_PARAMETER);
 
 		obj_surface->subsampling = SUBSAMPLE_YUV420;
 		obj_surface->y_cr_offset = obj_surface->height;
-		obj_surface->y_cb_offset = memory_attribute->layers[2].offset[0] / obj_surface->width;
+		obj_surface->y_cb_offset = offsets[2] / obj_surface->width;
 		obj_surface->cb_cr_width = ALIGN(obj_surface->orig_width, 2) / 2;
 		obj_surface->cb_cr_height = ALIGN(obj_surface->orig_height, 2) / 2;
-		obj_surface->cb_cr_pitch = memory_attribute->layers[1].pitch[0];
+		obj_surface->cb_cr_pitch = pitches[1];
 
 		if (tiling)
 			ASSERT_RET(IS_ALIGNED(obj_surface->cb_cr_pitch, 128), VA_STATUS_ERROR_INVALID_PARAMETER);
@@ -2157,15 +2193,15 @@ i965_surface_external_memory2(VADriverContextP ctx,
 	case VA_FOURCC_IYUV:
 	case VA_FOURCC_IMC3:
 	case VA_FOURCC_I010:
-		ASSERT_RET(memory_attribute->num_layers == 3, VA_STATUS_ERROR_INVALID_PARAMETER);
-		ASSERT_RET(memory_attribute->layers[1].pitch[0] == memory_attribute->layers[2].pitch[0], VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(num_planes == 3, VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(pitches[1] == pitches[2], VA_STATUS_ERROR_INVALID_PARAMETER);
 
 		obj_surface->subsampling = SUBSAMPLE_YUV420;
 		obj_surface->y_cb_offset = obj_surface->height;
-		obj_surface->y_cr_offset = memory_attribute->layers[2].offset[0] / obj_surface->width;
+		obj_surface->y_cr_offset = offsets[2] / obj_surface->width;
 		obj_surface->cb_cr_width = ALIGN(obj_surface->orig_width, 2) / 2;
 		obj_surface->cb_cr_height = ALIGN(obj_surface->orig_height, 2) / 2;
-		obj_surface->cb_cr_pitch = memory_attribute->layers[1].pitch[0];
+		obj_surface->cb_cr_pitch = pitches[1];
 		if (tiling)
 			ASSERT_RET(IS_ALIGNED(obj_surface->cb_cr_pitch, 128), VA_STATUS_ERROR_INVALID_PARAMETER);
 		else
@@ -2175,14 +2211,14 @@ i965_surface_external_memory2(VADriverContextP ctx,
 
 	case VA_FOURCC_YUY2:
 	case VA_FOURCC_UYVY:
-		ASSERT_RET(memory_attribute->num_layers == 1, VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(num_planes == 1, VA_STATUS_ERROR_INVALID_PARAMETER);
 
 		obj_surface->subsampling = SUBSAMPLE_YUV422H;
 		obj_surface->y_cb_offset = 0;
 		obj_surface->y_cr_offset = 0;
 		obj_surface->cb_cr_width = obj_surface->orig_width / 2;
 		obj_surface->cb_cr_height = obj_surface->orig_height;
-		obj_surface->cb_cr_pitch = memory_attribute->layers[0].pitch[0];
+		obj_surface->cb_cr_pitch = pitches[0];
 
 		break;
 
@@ -2191,7 +2227,7 @@ i965_surface_external_memory2(VADriverContextP ctx,
 	case VA_FOURCC_BGRA:
 	case VA_FOURCC_BGRX:
 	case VA_FOURCC_ARGB:
-		ASSERT_RET(memory_attribute->num_layers == 1, VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(num_planes == 1, VA_STATUS_ERROR_INVALID_PARAMETER);
 
 		obj_surface->subsampling = SUBSAMPLE_RGBX;
 		obj_surface->y_cb_offset = 0;
@@ -2203,7 +2239,7 @@ i965_surface_external_memory2(VADriverContextP ctx,
 		break;
 
 	case VA_FOURCC_Y800: /* monochrome surface */
-		ASSERT_RET(memory_attribute->num_layers == 1, VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(num_planes == 1, VA_STATUS_ERROR_INVALID_PARAMETER);
 
 		obj_surface->subsampling = SUBSAMPLE_YUV400;
 		obj_surface->y_cb_offset = 0;
@@ -2215,15 +2251,15 @@ i965_surface_external_memory2(VADriverContextP ctx,
 		break;
 
 	case VA_FOURCC_411P:
-		ASSERT_RET(memory_attribute->num_layers == 3, VA_STATUS_ERROR_INVALID_PARAMETER);
-		ASSERT_RET(memory_attribute->layers[1].pitch[0] == memory_attribute->layers[2].pitch[0], VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(num_planes == 3, VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(pitches[1] == pitches[2], VA_STATUS_ERROR_INVALID_PARAMETER);
 
 		obj_surface->subsampling = SUBSAMPLE_YUV411;
 		obj_surface->y_cb_offset = obj_surface->height;
-		obj_surface->y_cr_offset = memory_attribute->layers[2].offset[0] / obj_surface->width;
+		obj_surface->y_cr_offset = offsets[2] / obj_surface->width;
 		obj_surface->cb_cr_width = obj_surface->orig_width / 4;
 		obj_surface->cb_cr_height = obj_surface->orig_height;
-		obj_surface->cb_cr_pitch = memory_attribute->layers[1].pitch[0];
+		obj_surface->cb_cr_pitch = pitches[1];
 		if (tiling)
 			ASSERT_RET(IS_ALIGNED(obj_surface->cb_cr_pitch, 128), VA_STATUS_ERROR_INVALID_PARAMETER);
 		else
@@ -2231,15 +2267,15 @@ i965_surface_external_memory2(VADriverContextP ctx,
 		break;
 
 	case VA_FOURCC_422H:
-		ASSERT_RET(memory_attribute->num_layers == 3, VA_STATUS_ERROR_INVALID_PARAMETER);
-		ASSERT_RET(memory_attribute->layers[1].pitch[0] == memory_attribute->layers[2].pitch[0], VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(num_planes == 3, VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(pitches[1] == pitches[2], VA_STATUS_ERROR_INVALID_PARAMETER);
 
 		obj_surface->subsampling = SUBSAMPLE_YUV422H;
 		obj_surface->y_cb_offset = obj_surface->height;
-		obj_surface->y_cr_offset = memory_attribute->layers[2].offset[0] / obj_surface->width;
+		obj_surface->y_cr_offset = offsets[2] / obj_surface->width;
 		obj_surface->cb_cr_width = ALIGN(obj_surface->orig_width, 2) / 2;
 		obj_surface->cb_cr_height = obj_surface->orig_height;
-		obj_surface->cb_cr_pitch = memory_attribute->layers[1].pitch[0];
+		obj_surface->cb_cr_pitch = pitches[1];
 		if (tiling)
 			ASSERT_RET(IS_ALIGNED(obj_surface->cb_cr_pitch, 128), VA_STATUS_ERROR_INVALID_PARAMETER);
 		else
@@ -2248,29 +2284,29 @@ i965_surface_external_memory2(VADriverContextP ctx,
 		break;
 
 	case VA_FOURCC_YV16:
-		ASSERT_RET(memory_attribute->num_layers == 3, VA_STATUS_ERROR_INVALID_PARAMETER);
-		ASSERT_RET(memory_attribute->layers[1].pitch[0] == memory_attribute->layers[2].pitch[0], VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(num_planes == 3, VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(pitches[1] == pitches[2], VA_STATUS_ERROR_INVALID_PARAMETER);
 
 		obj_surface->subsampling = SUBSAMPLE_YUV422H;
-		obj_surface->y_cr_offset = memory_attribute->layers[1].offset[0] / obj_surface->width;
-		obj_surface->y_cb_offset = memory_attribute->layers[2].offset[0] / obj_surface->width;
+		obj_surface->y_cr_offset = offsets[1] / obj_surface->width;
+		obj_surface->y_cb_offset = offsets[2] / obj_surface->width;
 		obj_surface->cb_cr_width = ALIGN(obj_surface->orig_width, 2) / 2;
 		obj_surface->cb_cr_height = obj_surface->orig_height;
-		obj_surface->cb_cr_pitch = memory_attribute->layers[1].pitch[0];
+		obj_surface->cb_cr_pitch = pitches[1];
 		ASSERT_RET(IS_ALIGNED(obj_surface->cb_cr_pitch, i965->codec_info->min_linear_wpitch), VA_STATUS_ERROR_INVALID_PARAMETER);
 
 		break;
 
 	case VA_FOURCC_422V:
-		ASSERT_RET(memory_attribute->num_layers == 3, VA_STATUS_ERROR_INVALID_PARAMETER);
-		ASSERT_RET(memory_attribute->layers[1].pitch[0] == memory_attribute->layers[2].pitch[0], VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(num_planes == 3, VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(pitches[1] == pitches[2], VA_STATUS_ERROR_INVALID_PARAMETER);
 
 		obj_surface->subsampling = SUBSAMPLE_YUV422H;
 		obj_surface->y_cb_offset = obj_surface->height;
-		obj_surface->y_cr_offset = memory_attribute->layers[2].offset[0] / obj_surface->width;
+		obj_surface->y_cr_offset = offsets[2] / obj_surface->width;
 		obj_surface->cb_cr_width = obj_surface->orig_width;
 		obj_surface->cb_cr_height = ALIGN(obj_surface->orig_height, 2) / 2;
-		obj_surface->cb_cr_pitch = memory_attribute->layers[1].pitch[0];
+		obj_surface->cb_cr_pitch = pitches[1];
 		if (tiling)
 			ASSERT_RET(IS_ALIGNED(obj_surface->cb_cr_pitch, 128), VA_STATUS_ERROR_INVALID_PARAMETER);
 		else
@@ -2279,15 +2315,15 @@ i965_surface_external_memory2(VADriverContextP ctx,
 		break;
 
 	case VA_FOURCC_444P:
-		ASSERT_RET(memory_attribute->num_layers == 3, VA_STATUS_ERROR_INVALID_PARAMETER);
-		ASSERT_RET(memory_attribute->layers[1].pitch[0] == memory_attribute->layers[2].pitch[0], VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(num_planes == 3, VA_STATUS_ERROR_INVALID_PARAMETER);
+		ASSERT_RET(pitches[1] == pitches[2], VA_STATUS_ERROR_INVALID_PARAMETER);
 
 		obj_surface->subsampling = SUBSAMPLE_YUV444;
 		obj_surface->y_cb_offset = obj_surface->height;
-		obj_surface->y_cr_offset = memory_attribute->layers[2].offset[0] / obj_surface->width;
+		obj_surface->y_cr_offset = offsets[2] / obj_surface->width;
 		obj_surface->cb_cr_width = obj_surface->orig_width;
 		obj_surface->cb_cr_height = obj_surface->orig_height;
-		obj_surface->cb_cr_pitch = memory_attribute->layers[1].pitch[0];
+		obj_surface->cb_cr_pitch = pitches[1];
 		if (tiling)
 			ASSERT_RET(IS_ALIGNED(obj_surface->cb_cr_pitch, 128), VA_STATUS_ERROR_INVALID_PARAMETER);
 		else
@@ -2531,11 +2567,18 @@ i965_CreateSurfaces2(
 
 	/* Error recovery */
 	if (VA_STATUS_SUCCESS != vaStatus) {
-		/* surfaces[i-1] was the last successful allocation */
-		for (; i--;) {
-			struct object_surface *obj_surface = SURFACE(surfaces[i]);
+		/* surfaces[i] is the surface that failed to be created */
+		surfaces[i] = VA_INVALID_SURFACE;
 
-			surfaces[i] = VA_INVALID_SURFACE;
+		/* the surfaces after it were never created */
+		for (j = i + 1; j < num_surfaces; j++)
+			surfaces[j] = VA_INVALID_SURFACE;
+
+		/* surfaces[i-1] was the last successful allocation */
+		for (j = i - 1; j >= 0; j--) {
+			struct object_surface *obj_surface = SURFACE(surfaces[j]);
+
+			surfaces[j] = VA_INVALID_SURFACE;
 			assert(obj_surface);
 			i965_destroy_surface(&i965->surface_heap, (struct object_base *)obj_surface);
 		}
@@ -3420,7 +3463,6 @@ i965_create_buffer_internal(VADriverContextP ctx,
 			   type == VAEncFEIMBCodeBufferType ||
 			   type == VAEncFEIDistortionBufferType ||
 			   type == VAEncFEIMBControlBufferType ||
-			   type == VAEncFEIMVPredictorBufferType ||
 			   type == VAEncFEIMVPredictorBufferType ||
 			   type == VAStatsStatisticsBufferType ||
 			   type == VAStatsStatisticsBottomFieldBufferType ||
@@ -6201,7 +6243,7 @@ i965_hw_putimage(VADriverContextP ctx,
 
 	if (!obj_surface->bo) {
 		unsigned int tiling, swizzle;
-		int surface_sampling = get_sampling_from_fourcc(obj_image->image.format.fourcc);;
+		int surface_sampling = get_sampling_from_fourcc(obj_image->image.format.fourcc);
 		dri_bo_get_tiling(obj_image->bo, &tiling, &swizzle);
 
 		i965_check_alloc_surface_bo(ctx,
@@ -6240,8 +6282,6 @@ static Bool use_hw_put_image(struct i965_driver_data *const i965, struct object_
 	if (!HAS_VPP(i965))
 		return false;
 
-#define HAS_VPP_P010(ctx) ((ctx)->codec_info->has_vpp_p010 && \
-						   (ctx)->intel.has_bsd)
 	/* mpv will try to probe all formats, even if we don't have support for it. */
 	if (obj_image && obj_image->image.format.fourcc == VA_FOURCC_P010 && !HAS_VPP_P010(i965))
 		return false;
